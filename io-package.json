@@ -140,7 +140,8 @@
     },
     "messagebox": true,
     "supportedMessages": {
-      "deviceManager": true
+      "deviceManager": true,
+      "help": true
     },
     "dependencies": [
       {
@@ -237,6 +238,7 @@
       "common": {
         "role": "info.status",
         "name": "List of reachable miners",
+        "desc": "Comma-separated names of reachable miners. An empty string means none are reachable.",
         "type": "string",
         "read": true,
         "write": false,

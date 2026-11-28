@@ -2,6 +2,7 @@ import * as utils from '@iobroker/adapter-core';
 import type {} from './lib/adapter-config';
 import { I18n } from '@iobroker/adapter-core';
 import MinerAdapterDeviceManagement from './lib/MinerAdapterDeviceManagement';
+import { getAdapterHelp } from './lib/help';
 import { categoryKeys } from './lib/miner/model/Category';
 import { MinerManager } from './lib/miner/miner/MinerManager';
 import type { IOBrokerDeviceSettings, IOBrokerMinerSettings } from './miner/model/IOBrokerMinerSettings';
@@ -72,7 +73,7 @@ export class MinerAdapter extends utils.Adapter {
         this.on('ready', this.onReady.bind(this));
         this.on('stateChange', this.onStateChange.bind(this));
         // this.on('objectChange', this.onObjectChange.bind(this));
-        // this.on('message', this.onMessage.bind(this));
+        this.on('message', this.onMessage.bind(this));
         this.on('unload', this.onUnload.bind(this));
 
         this.deviceManagement = new MinerAdapterDeviceManagement(this);
@@ -321,22 +322,17 @@ export class MinerAdapter extends utils.Adapter {
         }
     }
 
-    // If you need to accept messages in your adapter, uncomment the following block and the corresponding line in the constructor.
-    // /**
-    //  * Some message was sent to this instance over message box. Used by email, pushover, text2speech, ...
-    //  * Using this method requires "common.messagebox" property to be set to true in io-package.json
-    //  */
-    // private onMessage(obj: ioBroker.Message): void {
-    //     if (typeof obj === 'object' && obj.message) {
-    //         if (obj.command === 'send') {
-    //             // e.g. send email or pushover or whatever
-    //             this.log.info('send command');
-
-    //             // Send response in callback if required
-    //             if (obj.callback) this.sendTo(obj.from, obj.command, 'Message received', obj.callback);
-    //         }
-    //     }
-    // }
+    /**
+     * Describes this instance to agents and script authors over the ioBroker message bus.
+     *
+     * @param message - the incoming message
+     */
+    private onMessage(message: ioBroker.Message): void {
+        if (message?.command === 'help' && message.callback) {
+            const response = getAdapterHelp(this.namespace, this.config.checkForUpdates !== false);
+            this.sendTo(message.from, message.command, response, message.callback);
+        }
+    }
 
     private async createBasicObjectStructure(): Promise<void> {
         for (const key of categoryKeys) {
