@@ -3,6 +3,7 @@
  * while at least one answers.
  */
 
+const assert = require('node:assert/strict');
 const net = require('net');
 
 const summaryVersionFixture = require('../../src/lib/miner/fixture/nano3s-summary+version.json');
@@ -85,6 +86,10 @@ exports.runTests = function (suite) {
             await harness.startAdapterAndWait();
 
             await waitForState(harness, 'miner.0.miner.it-cgminer.info.online', true, 10_000);
+            const unreachableId = 'miner.0.miner.it-cgminer.info.unreachable';
+            const unreachable = await harness.objects.getObjectAsync(unreachableId);
+            assert.equal(unreachable?.common?.role, 'indicator.maintenance.unreach');
+            await waitForState(harness, unreachableId, false, 5_000);
             // a non-empty list is what turns the instance green in the admin
             await waitForState(harness, 'miner.0.info.connection', 'integration test miner', 5_000);
         }).timeout(30_000);
@@ -94,7 +99,7 @@ exports.runTests = function (suite) {
 
             // offline after 3 failed polls: with the backoff that is a few seconds at a 500 ms poll interval
             await waitForState(harness, 'miner.0.miner.it-cgminer.info.online', false, 20_000);
-            // wait instead of reading once: the adapter writes info.online first and the list right after it
+            await waitForState(harness, 'miner.0.miner.it-cgminer.info.unreachable', true, 5_000);
             await waitForState(harness, 'miner.0.info.connection', '', 5_000);
         }).timeout(30_000);
     });

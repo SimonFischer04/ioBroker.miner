@@ -622,7 +622,7 @@ export class MinerAdapter extends utils.Adapter {
     }
 
     /**
-     * Writes a device's `info.online` and keeps the instance's `info.connection` in sync with it.
+     * Writes a device's reachability states and keeps the instance's `info.connection` in sync with them.
      *
      * @param settings - the device settings
      * @param online - whether the device's miner is reachable
@@ -630,6 +630,7 @@ export class MinerAdapter extends utils.Adapter {
     private async setDeviceOnline(settings: IOBrokerDeviceSettings, online: boolean): Promise<void> {
         const deviceId = this.getDeviceObjectId(settings);
         await this.setState(`${deviceId}.info.online`, { val: online, ack: true });
+        await this.setStateChangedAsync(`${deviceId}.info.unreachable`, { val: !online, ack: true });
         if (online) {
             this.onlineDevices.set(deviceId, isMiner(settings) ? settings.name || settings.settings.host : deviceId);
         } else {
@@ -813,6 +814,13 @@ export class MinerAdapter extends utils.Adapter {
             minerType: { name: 'Miner Type', type: 'string', read: true, write: false },
             host: { name: 'Host', type: 'string', read: true, write: false },
             online: { name: 'Online', type: 'boolean', role: 'indicator.reachable', read: true, write: false },
+            unreachable: {
+                name: 'Unreachable',
+                type: 'boolean',
+                role: 'indicator.maintenance.unreach',
+                read: true,
+                write: false,
+            },
             lastSeen: { name: 'Last Seen', type: 'number', role: 'date', read: true, write: false },
         };
         for (const [id, common] of Object.entries(infoStates)) {
