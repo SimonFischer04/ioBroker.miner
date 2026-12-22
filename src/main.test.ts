@@ -11,6 +11,8 @@ import { AvalonMiner } from './lib/miner/miner/AvalonMiner';
 import type { CustomChannelDefinition, DynamicCustomChannelDefinition } from './lib/miner/model/CustomFeature';
 import { PoolFeatureKey } from './lib/miner/model/PoolFeature';
 import type { PoolStats } from './lib/miner/model/PoolStats';
+import type { ServiceStats } from './lib/miner/model/ServiceStats';
+import type { WhatToMineSettings } from './lib/miner/model/ServiceSettings';
 
 /** Only the adapter dependencies used by initialization and update checks. */
 class AdapterMock extends EventEmitter {
@@ -947,5 +949,235 @@ describe('pool devices', () => {
 
         expect(active.has('my-pool')).to.equal(false);
         expect(writes.get('pool.my-pool.enabled')).to.equal(false);
+    });
+});
+
+describe('service devices', () => {
+    interface ServiceTestAdapter {
+        serviceManager: {
+            init: (settings: object) => Promise<object>;
+            has: (id: string) => boolean;
+            close: (id: string) => Promise<void>;
+        };
+        extendObject: (id: string, obj: { type?: string; common?: object }) => Promise<void>;
+        setObject: (id: string, obj: { native?: object }) => Promise<void>;
+        setState: (id: string, state: { val: unknown }) => Promise<void>;
+        setStateChangedAsync: (id: string, state: { val: unknown }) => Promise<void>;
+        getStateAsync: (id: string) => Promise<{ val: unknown } | null>;
+        getObjectAsync: (id: string) => Promise<object | null>;
+        getForeignObjectsAsync: () => Promise<Record<string, object>>;
+        delObjectAsync: (id: string) => Promise<void>;
+        namespace: string;
+        initDevice: (device: ioBroker.DeviceObject) => Promise<void>;
+        delDevice: (id: string) => Promise<boolean>;
+        updateDevice: (settings: object) => Promise<void>;
+        processNewStats: (miner: object, settings: object, stats: object) => Promise<void>;
+        setDeviceOnline: (settings: object, online: boolean) => Promise<void>;
+    }
+
+    const stats: ServiceStats = {
+        // 1 TH/s yields 0.05 USD per day
+        market: { coin: 'BTC', algorithm: 'SHA-256', price: 50_000, coinsPerHash: 1e-18, revenuePerHash: 5e-14 },
+    };
+    const total = 'service.my-service.profitability';
+    const minerPath = (id: string): string => `service.my-service.miners.${id}`;
+
+    function createDevice(override: Partial<WhatToMineSettings> = {}): ioBroker.DeviceObject {
+        return {
+            _id: 'miner.0.service.my-service',
+            common: { name: 'my service' },
+            native: {
+                category: 'service',
+                name: 'my service',
+                settings: {
+                    serviceType: 'whatToMine',
+                    id: 'my-service',
+                    pollInterval: 600_000,
+                    coinId: 1,
+                    electricityPrice: 0.1,
+                    poolFee: 0,
+                    minerIds: ['a', 'b'],
+                    hashrate: 0,
+                    power: 0,
+                    ...override,
+                },
+            },
+        } as unknown as ioBroker.DeviceObject;
+    }
+
+    function createServiceTestAdapter(device: ioBroker.DeviceObject): {
+        adapter: ServiceTestAdapter;
+        objects: Set<string>;
+        writes: Map<string, unknown>;
+        replaced: Map<string, { native?: object }>;
+        publish: () => Promise<void>;
+        minerStats: (id: string, minerStats: object) => Promise<void>;
+        minerOffline: (id: string) => Promise<void>;
+    } {
+        const adapter = createTestAdapter() as unknown as ServiceTestAdapter;
+        const objects = new Set<string>();
+        const writes = new Map<string, unknown>();
+        const replaced = new Map<string, { native?: object }>();
+        const active = new Set<string>();
+        let onStats: ((stats: ServiceStats) => Promise<void>) | undefined;
+
+        adapter.namespace = 'miner.0';
+        adapter.serviceManager = {
+            init: settings => {
+                active.add((settings as { id: string }).id);
+                return Promise.resolve({
+                    subscribeToStats: (cb: (stats: ServiceStats) => Promise<void>) => (onStats = cb),
+                    subscribeToOnlineStatus: () => {},
+                });
+            },
+            has: id => active.has(id),
+            close: id => {
+                active.delete(id);
+                return Promise.resolve();
+            },
+        };
+        adapter.extendObject = id => {
+            objects.add(id);
+            return Promise.resolve();
+        };
+        adapter.setObject = (id, obj) => {
+            replaced.set(id, obj);
+            return Promise.resolve();
+        };
+        adapter.setState = (id, state) => {
+            writes.set(id, state.val);
+            return Promise.resolve();
+        };
+        adapter.setStateChangedAsync = adapter.setState;
+        adapter.getStateAsync = id => Promise.resolve(writes.has(id) ? { val: writes.get(id) } : null);
+        adapter.getObjectAsync = id =>
+            Promise.resolve([device._id, 'service.my-service'].includes(id) ? structuredClone(device) : null);
+        adapter.getForeignObjectsAsync = () =>
+            Promise.resolve(
+                Object.fromEntries(
+                    [...objects].filter(id => /\.miners\.[^.]+$/.test(id)).map(id => [`miner.0.${id}`, {}]),
+                ),
+            );
+        adapter.delObjectAsync = id => {
+            for (const existing of [...objects]) {
+                if (existing === id || existing.startsWith(`${id}.`)) {
+                    objects.delete(existing);
+                }
+            }
+            return Promise.resolve();
+        };
+        const minerSettings = (id: string): object => ({
+            category: 'miner',
+            name: id,
+            settings: { id, host: 'localhost' },
+        });
+        const miner = { getSupportedFeatures: () => [MinerFeatureKey.stats] };
+        return {
+            adapter,
+            objects,
+            writes,
+            replaced,
+            publish: async () => onStats?.(stats),
+            minerStats: (id, values) => adapter.processNewStats(miner, minerSettings(id), values),
+            minerOffline: id => adapter.setDeviceOnline(minerSettings(id), false),
+        };
+    }
+
+    it('calculates the profitability of the selected miners and their total', async () => {
+        const device = createDevice();
+        const { adapter, objects, writes, publish, minerStats } = createServiceTestAdapter(device);
+        await minerStats('a', { totalHashrate: 100e12, power: 1000 });
+        await minerStats('b', { totalHashrate: 20e12, power: 500 });
+        await adapter.initDevice(device);
+        await publish();
+
+        expect(writes.get(`${minerPath('a')}.revenue`)).to.be.closeTo(5, 1e-9);
+        expect(writes.get(`${minerPath('a')}.cost`)).to.be.closeTo(2.4, 1e-9);
+        expect(writes.get(`${minerPath('b')}.profit`)).to.be.closeTo(1 - 1.2, 1e-9);
+        expect(writes.get(`${total}.hashrate`)).to.equal(120e12);
+        expect(writes.get(`${total}.profit`)).to.be.closeTo(6 - 3.6, 1e-9);
+        expect(writes.get('service.my-service.info.coin')).to.equal('BTC');
+        expect(writes.get('service.my-service.info.online')).to.equal(true);
+        // every written state has an object
+        const written = [...writes.keys()].filter(id => id.startsWith('service.'));
+        expect([...objects]).to.include.members(written);
+    });
+
+    it('calculates again as soon as a miner goes online or offline', async () => {
+        const device = createDevice();
+        const { adapter, writes, publish, minerStats, minerOffline } = createServiceTestAdapter(device);
+        await adapter.initDevice(device);
+        await publish();
+        expect(writes.get(`${total}.revenue`)).to.equal(0);
+        expect(writes.get(`${total}.breakEvenPrice`)).to.equal(null);
+
+        await minerStats('a', { totalHashrate: 100e12, power: 1000 });
+        expect(writes.get(`${total}.revenue`)).to.be.closeTo(5, 1e-9);
+
+        // the hashrate and power it reported last don't count any more
+        await minerOffline('a');
+        expect(writes.get(`${total}.revenue`)).to.equal(0);
+        expect(writes.get(`${total}.cost`)).to.equal(0);
+        expect(writes.get(`${minerPath('a')}.profit`)).to.equal(0);
+    });
+
+    it('reports cost and profit as unknown when a miner does not report its power', async () => {
+        const device = createDevice({ minerIds: ['a'] });
+        const { adapter, writes, publish, minerStats } = createServiceTestAdapter(device);
+        await minerStats('a', { totalHashrate: 100e12 });
+        await adapter.initDevice(device);
+        await publish();
+
+        expect(writes.get(`${total}.revenue`)).to.be.closeTo(5, 1e-9);
+        expect(writes.get(`${total}.cost`)).to.equal(null);
+        expect(writes.get(`${total}.profit`)).to.equal(null);
+    });
+
+    it('uses the entered power for a miner that does not report its power', async () => {
+        const device = createDevice({ power: 200 });
+        const { adapter, writes, publish, minerStats } = createServiceTestAdapter(device);
+        await minerStats('a', { totalHashrate: 100e12 });
+        await minerStats('b', { totalHashrate: 100e12, power: 1000 });
+        await adapter.initDevice(device);
+        await publish();
+
+        expect(writes.get(`${total}.power`)).to.equal(1200);
+    });
+
+    it('calculates with the entered hashrate and power when no miner is selected', async () => {
+        const device = createDevice({ minerIds: [], hashrate: 100e12, power: 1000 });
+        const { adapter, writes, publish } = createServiceTestAdapter(device);
+        await adapter.initDevice(device);
+        await publish();
+
+        expect(writes.get(`${total}.profit`)).to.be.closeTo(2.6, 1e-9);
+        expect(writes.get(`${total}.breakEvenPrice`)).to.be.closeTo(5 / 24, 1e-9);
+    });
+
+    it('drops a deselected miner from the settings and removes its channel', async () => {
+        const device = createDevice();
+        const { adapter, objects, replaced } = createServiceTestAdapter(device);
+        await adapter.initDevice(device);
+        expect(objects.has(minerPath('b'))).to.equal(true);
+
+        const updated = createDevice({ minerIds: ['a'] });
+        await adapter.updateDevice({ ...updated.native, enabled: true });
+        expect(replaced.get('service.my-service')?.native).to.deep.equal(updated.native);
+
+        await adapter.initDevice(updated);
+        expect(objects.has(minerPath('a'))).to.equal(true);
+        expect(objects.has(minerPath('b'))).to.equal(false);
+    });
+
+    it('writes nothing any more after the service was deleted', async () => {
+        const device = createDevice();
+        const { adapter, writes, publish, minerStats } = createServiceTestAdapter(device);
+        await adapter.initDevice(device);
+        await publish();
+
+        expect(await adapter.delDevice(device._id)).to.equal(true);
+        writes.clear();
+        await minerStats('a', { totalHashrate: 100e12, power: 1000 });
+        expect([...writes.keys()].filter(id => id.startsWith('service.'))).to.deep.equal([]);
     });
 });

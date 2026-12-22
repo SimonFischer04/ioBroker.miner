@@ -8,7 +8,7 @@ const { openDeviceManager } = require(path.join(__dirname, 'admin.js'));
     const { browser, page } = await openDeviceManager();
     try {
         // the "+" in the device manager toolbar
-        await page.mouse.click(300, 139);
+        await page.mouse.click(343, 139);
         const dialog = page.getByRole('dialog');
         await dialog.waitFor();
         // comboboxes: Category, Miner type

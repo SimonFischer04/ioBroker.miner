@@ -13,7 +13,7 @@ import {
 } from '@iobroker/dm-utils';
 import { I18n } from '@iobroker/adapter-core';
 import type { MinerAdapter } from '../main';
-import { categoryKeys } from './miner/model/Category';
+import { categoryKeys, type Category } from './miner/model/Category';
 import type {
     AvalonMinerSettings,
     BOSSettings,
@@ -32,13 +32,22 @@ import type {
     IOBrokerKnownDeviceSettings,
     IOBrokerMinerSettings,
     IOBrokerPoolSettings,
+    IOBrokerServiceSettings,
 } from '../miner/model/IOBrokerMinerSettings';
-import { decryptDeviceSettings, isMiner, isPool } from '../miner/model/IOBrokerMinerSettings';
+import { decryptDeviceSettings, isKnownDevice, isMiner, isPool, isService } from '../miner/model/IOBrokerMinerSettings';
 import { poolTypeKeys, type BraiinsPoolSettings, type PoolType } from './miner/model/PoolSettings';
 import { createPool } from './miner/pool/PoolFactory';
 import { BRAIINS_POOL_DEFAULT_POLL_INTERVAL_MS, BRAIINS_POOL_MIN_POLL_INTERVAL_MS } from './miner/pool/BraiinsPool';
 import { PoolFeatureKey } from './miner/model/PoolFeature';
-import { formatHashrate } from './utils/hashrate-utils';
+import { formatHashrate, parseNumber, splitHashrate, hashrateUnits, toHashesPerSecond } from './utils/hashrate-utils';
+import { serviceTypeKeys, type ServiceType, type WhatToMineSettings } from './miner/model/ServiceSettings';
+import { createService } from './miner/service/ServiceFactory';
+import {
+    getWhatToMineCoin,
+    WHAT_TO_MINE_DEFAULT_POLL_INTERVAL_MS,
+    WHAT_TO_MINE_MIN_POLL_INTERVAL_MS,
+    whatToMineCoins,
+} from './miner/service/WhatToMine';
 import type { PartialDeep } from 'type-fest';
 import { createMiner } from './miner/miner/MinerFactory';
 import { getMinerFeatureFullId, MinerFeatureKey } from './miner/model/MinerFeature';
@@ -54,6 +63,16 @@ import { CUSTOM_CHANNEL, resolveCustomFeatures, type CustomFeatureDefinition } f
  * value sent reconfigures the miner.
  */
 const CONTROL_DELAY_MS = 500;
+
+/**
+ * Names of the device categories, as translation keys.
+ */
+const categoryLabels: Record<Category, string> = { miner: 'Miner', pool: 'Pool', service: 'Service' };
+
+/**
+ * Form expression: whether miners are selected for a service.
+ */
+const hasMinersSelected = '(data.minerIds && data.minerIds.length > 0)';
 
 /**
  * Like `I18n.getTranslatedObject(key, ...args)`, but fills every `%s`: adapter-core only fills the first one
@@ -199,7 +218,7 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
         // TODO: re-open form with filled in values if something is missing after showing validation result
         // basically recursive call with existingSettings = return value of this function
 
-        if (!isMiner(existingSettings) && !isPool(existingSettings)) {
+        if (!isKnownDevice(existingSettings)) {
             this.adapter.log.error(
                 `MinerAdapterDeviceManagement/showDeviceConfigurationForm category ${existingSettings.category} is not supported.`,
             );
@@ -208,6 +227,11 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
 
         const existingMiner = isMiner(existingSettings) ? existingSettings : undefined;
         const existingPool = isPool(existingSettings) ? existingSettings : undefined;
+        const existingService = isService(existingSettings)
+            ? (existingSettings.settings as PartialDeep<WhatToMineSettings> | undefined)
+            : undefined;
+        const minerOptions = await this.getMinerOptions();
+        const fixedHashrate = splitHashrate(existingService?.hashrate || 0);
 
         const result: JsonFormData | undefined = await context.showForm(
             {
@@ -219,13 +243,13 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
                         newLine: true,
                         label: I18n.getTranslatedObject('Category'),
                         tooltip:
-                            'category of the device: a miner (hardware / mining software) or a pool account. Can not be changed later.',
-                        // a device keeps its category: miners and pools have different states
+                            'category of the device: a miner (hardware / mining software), a pool account or a service (e.g. for calculating the profitability). Can not be changed later.',
+                        // a device keeps its category: each has different states
                         disabled: !isNew,
                         options: categoryKeys.map(key => {
                             return {
                                 value: key,
-                                label: I18n.getTranslatedObject(key === 'pool' ? 'Pool' : 'Miner'),
+                                label: I18n.getTranslatedObject(categoryLabels[key]),
                             };
                         }),
                     },
@@ -237,6 +261,15 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
                         tooltip: 'the mining pool the account belongs to',
                         hidden: "data.category !== 'pool'",
                         options: poolTypeKeys.map(key => ({ value: key, label: getPoolTypeLabel(key) })),
+                    },
+                    serviceType: {
+                        type: 'select',
+                        format: 'dropdown',
+                        newLine: true,
+                        label: I18n.getTranslatedObject('Service'),
+                        tooltip: 'the web service to use',
+                        hidden: "data.category !== 'service'",
+                        options: serviceTypeKeys.map(key => ({ value: key, label: getServiceTypeLabel(key) })),
                     },
                     minerType: {
                         type: 'select',
@@ -287,6 +320,81 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
                         label: I18n.getTranslatedObject('poll interval'),
                         tooltip: `interval to poll the pool API for new data (in ms). The pool updates its statistics about once a minute and limits API requests, so at least ${BRAIINS_POOL_MIN_POLL_INTERVAL_MS} ms.`,
                         hidden: "data.category !== 'pool'",
+                    },
+                    coinId: {
+                        type: 'select',
+                        format: 'dropdown',
+                        newLine: true,
+                        label: I18n.getTranslatedObject('Coin'),
+                        tooltip: 'the coin to calculate the profitability of. Its algorithm has to match the miners.',
+                        hidden: "data.category !== 'service'",
+                        options: whatToMineCoins.map(coin => ({
+                            value: coin.id,
+                            label: `${coin.name} (${coin.tag}, ${coin.algorithm})`,
+                        })),
+                    },
+                    minerIds: {
+                        type: 'select',
+                        multiple: true,
+                        newLine: true,
+                        label: I18n.getTranslatedObject('Miners'),
+                        help: I18n.getTranslatedObject(
+                            'Calculates with the hashrate and power these miners report. Select none to enter them below.',
+                        ),
+                        hidden: "data.category !== 'service'",
+                        options: minerOptions,
+                    },
+                    fixedHashrate: {
+                        type: 'number',
+                        newLine: true,
+                        min: 0,
+                        label: I18n.getTranslatedObject('Hashrate'),
+                        tooltip: 'hashrate to calculate with',
+                        hidden: `data.category !== 'service' || ${hasMinersSelected}`,
+                    },
+                    fixedHashrateUnit: {
+                        type: 'select',
+                        format: 'dropdown',
+                        label: I18n.getTranslatedObject('Unit'),
+                        hidden: `data.category !== 'service' || ${hasMinersSelected}`,
+                        options: hashrateUnits.map(unit => ({ value: unit, label: unit })),
+                    },
+                    fixedPower: {
+                        type: 'number',
+                        newLine: true,
+                        min: 0,
+                        label: I18n.getTranslatedObject('Power (W)'),
+                        help: I18n.getTranslatedObject(
+                            'With miners selected: only used for each miner that does not report its power. 0 = unknown.',
+                        ),
+                        hidden: "data.category !== 'service'",
+                    },
+                    electricityPrice: {
+                        type: 'number',
+                        newLine: true,
+                        min: 0,
+                        step: 0.01,
+                        label: I18n.getTranslatedObject('Electricity price (USD/kWh)'),
+                        help: I18n.getTranslatedObject('In US dollars, like all amounts of WhatToMine.'),
+                        hidden: "data.category !== 'service'",
+                    },
+                    poolFee: {
+                        type: 'number',
+                        newLine: true,
+                        min: 0,
+                        max: 100,
+                        step: 0.1,
+                        label: I18n.getTranslatedObject('Pool fee (%)'),
+                        tooltip: 'fee of the pool in percent, deducted from the revenue',
+                        hidden: "data.category !== 'service'",
+                    },
+                    servicePollInterval: {
+                        type: 'number',
+                        newLine: true,
+                        min: WHAT_TO_MINE_MIN_POLL_INTERVAL_MS,
+                        label: I18n.getTranslatedObject('poll interval'),
+                        tooltip: `interval to get new market data and calculate the profitability (in ms), at least ${WHAT_TO_MINE_MIN_POLL_INTERVAL_MS} ms`,
+                        hidden: "data.category !== 'service'",
                     },
                     host: {
                         type: 'text',
@@ -386,6 +494,19 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
                     poolType: existingPool?.settings?.poolType ?? poolTypeKeys[0],
                     apiToken: (existingPool?.settings as PartialDeep<BraiinsPoolSettings>)?.apiToken ?? '',
                     poolPollInterval: existingPool?.settings?.pollInterval ?? BRAIINS_POOL_DEFAULT_POLL_INTERVAL_MS,
+                    // service
+                    serviceType: existingService?.serviceType ?? serviceTypeKeys[0],
+                    coinId: existingService?.coinId ?? whatToMineCoins[0].id,
+                    // without the miners that were deleted since: the form couldn't show them
+                    minerIds: (existingService?.minerIds ?? []).filter(id =>
+                        minerOptions.some(option => option.value === id),
+                    ),
+                    fixedHashrate: fixedHashrate.value,
+                    fixedHashrateUnit: fixedHashrate.unit,
+                    fixedPower: existingService?.power ?? 0,
+                    electricityPrice: existingService?.electricityPrice,
+                    poolFee: existingService?.poolFee ?? 0,
+                    servicePollInterval: existingService?.pollInterval ?? WHAT_TO_MINE_DEFAULT_POLL_INTERVAL_MS,
                 },
                 title,
             },
@@ -397,6 +518,9 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
 
         if (isPool({ category: result.category })) {
             return this.toPoolSettings(context, result);
+        }
+        if (isService({ category: result.category })) {
+            return this.toServiceSettings(context, result);
         }
 
         // TODO: check category && minerType
@@ -692,6 +816,123 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
     }
 
     /**
+     * The configured miners, as options of a select.
+     */
+    private async getMinerOptions(): Promise<{ value: string; label: string }[]> {
+        const options: { value: string; label: string }[] = [];
+        for (const device of await this.adapter.getDevicesAsync()) {
+            const settings = device.native as IOBrokerDeviceSettings;
+            if (isMiner(settings) && settings.settings.id !== undefined) {
+                options.push({ value: settings.settings.id, label: settings.name || settings.settings.host });
+            }
+        }
+        return options;
+    }
+
+    /**
+     * Build the settings of a service from the submitted form.
+     *
+     * @param context - the action context for showing messages
+     * @param result - the submitted form data
+     * @returns the settings, or undefined if the form is incomplete
+     */
+    private async toServiceSettings(
+        context: ActionContext,
+        result: JsonFormData,
+    ): Promise<IOBrokerServiceSettings | undefined> {
+        const serviceType = result.serviceType as ServiceType | undefined;
+        switch (serviceType) {
+            case 'whatToMine': {
+                const coinId = Number(result.coinId);
+                const minerIds = Array.isArray(result.minerIds) ? (result.minerIds as string[]) : [];
+                const hashrate = toHashesPerSecond(
+                    toAmount(result.fixedHashrate) ?? 0,
+                    String(result.fixedHashrateUnit),
+                );
+                const electricityPrice = toAmount(result.electricityPrice);
+
+                if (!getWhatToMineCoin(coinId)) {
+                    await context.showMessage(I18n.translate('Please select a coin'));
+                    return undefined;
+                }
+                if (minerIds.length === 0 && !hashrate) {
+                    await context.showMessage(I18n.translate('Please select miners or enter a hashrate'));
+                    return undefined;
+                }
+                if (electricityPrice === undefined) {
+                    await context.showMessage(I18n.translate('Please enter the electricity price'));
+                    return undefined;
+                }
+                const settings: WhatToMineSettings = {
+                    serviceType,
+                    id: result.id,
+                    pollInterval: Math.max(
+                        Number(result.servicePollInterval) || WHAT_TO_MINE_DEFAULT_POLL_INTERVAL_MS,
+                        WHAT_TO_MINE_MIN_POLL_INTERVAL_MS,
+                    ),
+                    coinId,
+                    electricityPrice,
+                    poolFee: Math.min(toAmount(result.poolFee) ?? 0, 100),
+                    minerIds,
+                    hashrate: hashrate ?? 0,
+                    power: toAmount(result.fixedPower) ?? 0,
+                };
+                return {
+                    category: 'service',
+                    name: result.name,
+                    enabled: result.enabled !== false,
+                    settings,
+                };
+            }
+
+            default: {
+                this.adapter.log.error(`MinerAdapterDeviceManagement serviceType ${serviceType} not supported`);
+                return undefined;
+            }
+        }
+    }
+
+    /**
+     * Device card rows of a service: profitability and coin price.
+     *
+     * @param deviceId - full object id of the device
+     * @returns the card rows, keyed by name
+     */
+    private async getServiceInfoItems(deviceId: string): Promise<Record<string, ConfigItemAny>> {
+        const value = async (id: string): Promise<ioBroker.StateValue | undefined> =>
+            (await this.adapter.getForeignStateAsync(`${deviceId}.${id}`))?.val;
+        // formatted here rather than bound to the states: they aren't rounded
+        const amount = async (label: string, id: string, unit: string, digits = 2): Promise<ConfigItemAny> => {
+            const val = await value(id);
+            return {
+                type: 'staticInfo',
+                label: I18n.getTranslatedObject(label),
+                data: typeof val === 'number' ? `${val.toFixed(digits)} ${unit}` : I18n.getTranslatedObject('Unknown'),
+            };
+        };
+
+        const coin = await value('info.coin');
+        const price = await value('market.price');
+        const profit = await value('profitability.profit');
+        const items: Record<string, ConfigItemAny> = {};
+        if (typeof coin === 'string' && typeof price === 'number') {
+            items.price = {
+                type: 'staticInfo',
+                label: I18n.getTranslatedObject('Coin price'),
+                data: `${coin}: ${price >= 1 ? price.toFixed(2) : Number(price.toPrecision(4))} USD`,
+            };
+        }
+        items.revenue = await amount('Revenue per day', 'profitability.revenue', 'USD');
+        items.cost = await amount('Electricity cost per day', 'profitability.cost', 'USD');
+        items.profit = {
+            ...(await amount('Profit per day', 'profitability.profit', 'USD')),
+            ...(typeof profit === 'number' ? { styleValue: { color: profit < 0 ? 'red' : 'green' } } : {}),
+        };
+        items.breakEvenPrice = await amount('Break-even power price', 'profitability.breakEvenPrice', 'USD/kWh', 4);
+        return items;
+    }
+
+    /**
      * Device card rows of a pool account: hashrate, workers and balance.
      *
      * @param deviceId - full object id of the device
@@ -866,6 +1107,11 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
                     customInfoItems,
                     await this.getPoolInfoItems(device._id, dummyPool.getSupportedFeatures()),
                 );
+            }
+
+            if (isService(settings) && settings.settings.serviceType) {
+                webUrl = createService(settings.settings).getWebUrl();
+                Object.assign(customInfoItems, await this.getServiceInfoItems(device._id));
             }
 
             if (isMiner(settings) && settings.settings.minerType) {
@@ -1282,7 +1528,7 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
             value => this.adapter.decrypt(value),
         );
 
-        if (!isMiner(currentSettings) && !isPool(currentSettings)) {
+        if (!isKnownDevice(currentSettings)) {
             this.adapter.log.error(
                 `MinerAdapterDeviceManagement/handleSettingsDevice category ${currentSettings.category} not supported`,
             );
@@ -1333,7 +1579,7 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
             this.adapter.decrypt(value),
         );
 
-        if (isPool(settings)) {
+        if (isPool(settings) || isService(settings)) {
             return {
                 id,
                 schema: {
@@ -1346,9 +1592,9 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
                             sm: 12,
                             disabled: 'true',
                         },
-                        poolType: {
+                        type: {
                             type: 'text',
-                            label: I18n.getTranslatedObject('Pool'),
+                            label: I18n.getTranslatedObject(categoryLabels[settings.category]),
                             newLine: true,
                             sm: 12,
                             disabled: 'true',
@@ -1360,7 +1606,9 @@ class MinerAdapterDeviceManagement extends DeviceManagement<MinerAdapter> {
                 },
                 data: {
                     name: obj.common.name,
-                    poolType: getPoolTypeLabel(settings.settings.poolType),
+                    type: isPool(settings)
+                        ? getPoolTypeLabel(settings.settings.poolType)
+                        : getServiceTypeLabel(settings.settings.serviceType),
                 },
             };
         }
@@ -1455,4 +1703,26 @@ function getPoolTypeLabel(poolType: PoolType): string {
             return poolType;
         }
     }
+}
+
+function getServiceTypeLabel(serviceType: ServiceType): string {
+    switch (serviceType) {
+        case 'whatToMine': {
+            return 'WhatToMine';
+        }
+
+        default: {
+            return serviceType;
+        }
+    }
+}
+
+/**
+ * The value of a number field of the form, or undefined if it is empty or negative.
+ *
+ * @param value - the submitted value
+ */
+function toAmount(value: unknown): number | undefined {
+    const amount = parseNumber(value);
+    return amount !== undefined && amount >= 0 ? amount : undefined;
 }

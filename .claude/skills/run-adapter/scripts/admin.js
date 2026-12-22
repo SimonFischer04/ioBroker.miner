@@ -6,11 +6,17 @@ const { chromium } = require('playwright');
 const ADMIN = process.env.ADMIN_URL || 'http://127.0.0.1:8081';
 
 /**
- * Dismisses admin's "Did you know?" tip dialog, shown on every fresh browser context.
+ * Dismisses what admin shows on top of a fresh browser context: unread news, one after another, and the
+ * "Did you know?" tip dialog.
  *
  * @param page - the Playwright page
  */
 async function dismissTips(page) {
+    const news = page.getByRole('button', { name: 'Acknowledge' });
+    for (let i = 0; i < 10 && (await news.count()); i++) {
+        await news.first().click();
+        await page.waitForTimeout(500);
+    }
     const ok = page.getByRole('button', { name: 'Ok' });
     if (await ok.count()) {
         await ok.first().click();
@@ -29,6 +35,7 @@ async function openAdmin(hash = '', { scale = 1 } = {}) {
     const browser = await chromium.launch();
     const context = await browser.newContext({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: scale });
     const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
     // not 'networkidle': admin keeps a socket open, that never settles
     await page.goto(`${ADMIN}/${hash}`, { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(6000);

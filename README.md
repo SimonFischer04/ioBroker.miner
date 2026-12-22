@@ -19,6 +19,7 @@ Interact with different crypto miner apis
 - [X] more miners support: bos+, xmrig, avalon, ...?
 - [ ] implement more features (controls + info from devices)
 - [ ] pools support (started: Braiins Pool)
+- [ ] services support (started: WhatToMine)
 - [ ] device discover
 - [ ] sentry
 - [ ] more: see Todo.md / issues
@@ -74,6 +75,21 @@ Besides miners, the adapter can monitor your account at a mining pool. Add a dev
   The pool updates its statistics about once a minute and allows only about one API request every 5 seconds (more can get your IP banned). Each poll makes two requests, so the poll interval is at least 30 seconds (default: 60 seconds), and requests of all Braiins Pool accounts in the adapter are spaced 5 seconds apart. With many accounts a poll simply waits its turn, so with more than about 5 accounts each one is polled less often than every 60 seconds.
 
 `info.online` of a pool shows whether the pool API is reachable with the token; it switches to `false` after 3 failed polls in a row.
+
+### Services
+Services are websites that provide data around mining. Add a device with category `service` in the device manager. Supported services:
+
+- **WhatToMine** (`whatToMine`): calculates what mining a coin yields and costs per day, using the coin's current price and difficulty from [WhatToMine](https://whattomine.com). No account or API token is needed.
+  - **Coin**: BTC, BCH, FB, LTC, DOGE, KAS, ALPH, XMR, ETC, ETHW, RVN, ERG or ZEC. Select one your miners actually mine: the adapter can't check whether the algorithm matches.
+  - **Miners**: the calculation uses the hashrate and power these miners report, in total and for each miner. A miner that is offline or disabled counts as 0. Without any miner selected, it uses a fixed hashrate and power you enter, e.g. to evaluate a miner before buying it.
+  - **Power**: some miners don't report their power (e.g. XMRig). Enter it here for them, otherwise cost and profit are unknown (`null`).
+  - **Electricity price**: in USD per kWh, because WhatToMine calculates in US dollars. All amounts are in USD.
+
+  `profitability.breakEvenPrice` is the electricity price up to which mining is profitable. Compare it with a dynamic electricity tariff in a script to decide when to mine.
+
+  New market data is fetched every 10 minutes by default (at least 5 minutes), and the calculation uses the hashrate and power at that moment. It is also updated when a selected miner goes online or offline. The hashrate, power and electricity price are not sent to WhatToMine.
+
+  Merged mining is not considered: with LTC selected, the DOGE mined along with it is not part of the revenue.
 
 ## Object model
 
@@ -137,6 +153,38 @@ miner.0
           hashrateScoring / hashrate5m / hashrate60m / hashrate24h   (number) H/s
       raw
         stats                        (string)   raw API responses (expert)
+```
+
+### Service tree
+```
+miner.0
+  service
+    <serviceId>                      (device)
+      enabled                        (boolean)  enable/disable polling of this service
+      info
+        serviceType                  (string)   e.g. whatToMine
+        coin                         (string)   e.g. BTC
+        algorithm                    (string)   e.g. SHA-256
+        online                       (boolean)  service API reachable
+        lastSeen                     (number)   unix ms
+      market
+        price                        (number)   USD per coin
+        difficulty                   (number)
+        networkHashrate              (number)   H/s
+        lagging                      (boolean)  the service reports its data on the coin as out of date
+      profitability                             total of the selected miners, or of the fixed hashrate and power;
+                                                values that can't be calculated are null
+        hashrate                     (number)   H/s
+        power                        (number)   W
+        coins                        (number)   mined coins per day, after the pool fee
+        revenue                      (number)   USD per day, after the pool fee
+        cost                         (number)   USD per day
+        profit                       (number)   USD per day
+        breakEvenPrice               (number)   USD/kWh up to which mining is profitable; null while nothing is mined
+      miners
+        <minerId>                    (channel)  the same states as in profitability, for each selected miner
+      raw
+        stats                        (string)   raw API response (expert)
 ```
 
 ### Example tree
@@ -234,6 +282,7 @@ Once more than one miner type supports the same thing, it is moved to the common
 * (claude) **NEW**: Custom feature channels can depend on the hardware (e.g. one per hashboard): they are created when a poll first reports them, and their objects are kept while the miner isn't polled yet
 * (claude) **NEW**: `custom` channel for features only a single miner type has (not standardised across miners yet); the device manager shows the writable ones, plus running and profile, as device controls
 * (claude) **NEW**: Pool support, starting with Braiins Pool: add a device with category `pool` and the API token of a Braiins Pool access profile to get the account's hashrate, worker counts, per-worker state and hashrate, balance and rewards under `miner.<instance>.pool.<poolId>`
+* (claude) **NEW**: Services, starting with WhatToMine: add a device with category `service` to calculate revenue, electricity cost and profit per day of your miners, and the electricity price up to which they are profitable, under `miner.<instance>.service.<serviceId>`
 * (claude) **FIXED**: TeamRedMiner devices kept being polled, and their states written, after they were disabled or deleted
 * (claude) **FIXED**: Setting `enabled` to `false` and right away to `true` again (e.g. from a script, to restart a device) could leave the device enabled but not polled
 * (claude) **FIXED**: Disabling or deleting a miner now waits for a poll that is just being written, so it can't write states afterwards; deleting an enabled device no longer logs a "this should not happen" error

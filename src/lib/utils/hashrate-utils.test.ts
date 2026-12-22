@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { formatHashrate, parseNumber, toHashesPerSecond } from './hashrate-utils';
+import { formatHashrate, parseNumber, splitHashrate, toHashesPerSecond } from './hashrate-utils';
 
 describe('hashrate-utils', () => {
     describe('toHashesPerSecond', () => {
@@ -47,6 +47,16 @@ describe('hashrate-utils', () => {
             expect(formatHashrate(999999)).to.equal('1 MH/s');
             expect(formatHashrate(999.996)).to.equal('1 kH/s');
             expect(formatHashrate(999.99)).to.equal('999.99 H/s');
+        });
+    });
+
+    describe('splitHashrate', () => {
+        it('picks a fitting unit without rounding, so the hashrate survives editing', () => {
+            expect(splitHashrate(0)).to.deep.equal({ value: 0, unit: 'H/s' });
+            expect(splitHashrate(1e12)).to.deep.equal({ value: 1, unit: 'TH/s' });
+            expect(splitHashrate(6.12345e12)).to.deep.equal({ value: 6.12345, unit: 'TH/s' });
+            const { value, unit } = splitHashrate(999.999e9);
+            expect(toHashesPerSecond(value, unit)).to.equal(999.999e9);
         });
     });
 });

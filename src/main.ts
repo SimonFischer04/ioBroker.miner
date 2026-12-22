@@ -9,8 +9,16 @@ import type {
     IOBrokerKnownDeviceSettings,
     IOBrokerMinerSettings,
     IOBrokerPoolSettings,
+    IOBrokerServiceSettings,
 } from './miner/model/IOBrokerMinerSettings';
-import { decryptDeviceSettings, encryptDeviceSettings, isMiner, isPool } from './miner/model/IOBrokerMinerSettings';
+import {
+    decryptDeviceSettings,
+    encryptDeviceSettings,
+    isKnownDevice,
+    isMiner,
+    isPool,
+    isService,
+} from './miner/model/IOBrokerMinerSettings';
 import { Level } from './lib/miner/model/Level';
 import {
     getMinerFeatureFullId,
@@ -49,6 +57,18 @@ import {
     getWorkerStateValues,
     poolChannels,
 } from './pool/poolStates';
+import { ServiceManager } from './lib/miner/service/ServiceManager';
+import type { Service } from './lib/miner/service/Service';
+import type { ServiceSettings, WhatToMineSettings } from './lib/miner/model/ServiceSettings';
+import type { ServiceStats } from './lib/miner/model/ServiceStats';
+import { calculateProfitability, sumLoads, type MiningLoad } from './lib/miner/service/profitability';
+import {
+    getProfitabilityStateValues,
+    getServiceStateObjects,
+    getServiceStateValues,
+    profitabilityStates,
+    serviceChannels,
+} from './service/serviceStates';
 
 /** First update check shortly after start, once the miners are initialized and reachable. */
 const UPDATE_CHECK_INITIAL_DELAY_MS = 60_000;
@@ -71,12 +91,24 @@ interface PoolWorkerChannels {
 }
 
 /**
+ * What the profitability of a service is calculated from.
+ */
+interface ServiceCalculation {
+    settings: WhatToMineSettings;
+    /** the data of the last poll */
+    stats: ServiceStats;
+    /** the miners that were running at the last calculation */
+    activeMiners: Set<string>;
+}
+
+/**
  *
  */
 export class MinerAdapter extends utils.Adapter {
     private readonly deviceManagement: MinerAdapterDeviceManagement;
     public readonly minerManager: MinerManager = new MinerManager();
     public readonly poolManager: PoolManager = new PoolManager();
+    public readonly serviceManager: ServiceManager = new ServiceManager();
     private readonly updateSources = new UpdateSources();
     private updateCheckHandle: AsyncIntervalReturnType | undefined;
     /**
@@ -92,6 +124,14 @@ export class MinerAdapter extends utils.Adapter {
      * The worker channels of a pool, by device object id. A pool without an entry hasn't been polled in this run yet.
      */
     private readonly poolWorkerChannels = new Map<string, PoolWorkerChannels>();
+    /**
+     * The polled services, by device object id. A service without an entry hasn't been polled in this run yet.
+     */
+    private readonly serviceCalculations = new Map<string, ServiceCalculation>();
+    /**
+     * Ids of the miners that are reachable and whose statistics have been written in this run.
+     */
+    private readonly minersWithStats = new Set<string>();
     /**
      * The last enable/disable in progress per device, see {@link runExclusive}.
      */
@@ -134,7 +174,7 @@ export class MinerAdapter extends utils.Adapter {
         // Reset the connection indicator during startup. Before 1.2.0 it was a boolean: existing instances keep their
         // object from the old version, so bring its type in line with the list it holds now
         await this.extendObject('info.connection', {
-            common: { type: 'string', role: 'info.status', name: 'List of reachable miners and pools' },
+            common: { type: 'string', role: 'info.status', name: 'List of reachable miners, pools and services' },
         });
         await this.setState('info.connection', '', true);
 
@@ -149,6 +189,7 @@ export class MinerAdapter extends utils.Adapter {
         this.subscribeStates(`miner.*.${CUSTOM_CHANNEL}.*`);
         this.subscribeStates('miner.*.enabled');
         this.subscribeStates('pool.*.enabled');
+        this.subscribeStates('service.*.enabled');
 
         this.scheduleUpdateChecks();
     }
@@ -163,6 +204,7 @@ export class MinerAdapter extends utils.Adapter {
             this.updateCheckHandle?.clear();
             await this.minerManager.closeAll();
             await this.poolManager.closeAll();
+            await this.serviceManager.closeAll();
 
             if (this.deviceManagement) {
                 await this.deviceManagement.close();
@@ -223,7 +265,7 @@ export class MinerAdapter extends utils.Adapter {
             const deviceSettings = decryptDeviceSettings(obj.native as IOBrokerDeviceSettings, value =>
                 this.decrypt(value),
             );
-            if (!isMiner(deviceSettings) && !isPool(deviceSettings)) {
+            if (!isKnownDevice(deviceSettings)) {
                 this.log.warn(`category ${deviceSettings.category} not yet supported`);
                 return;
             }
@@ -424,7 +466,7 @@ export class MinerAdapter extends utils.Adapter {
     }
 
     private async configureDeviceObject(settings: IOBrokerDeviceSettings): Promise<ioBroker.DeviceObject | undefined> {
-        if (!isMiner(settings) && !isPool(settings)) {
+        if (!isKnownDevice(settings)) {
             this.log.error(`category ${settings.category} is not yet supported.`);
             return;
         }
@@ -436,14 +478,18 @@ export class MinerAdapter extends utils.Adapter {
         this.log.debug(`extending device object ${id}`);
         // strip old (<=v1.0.4) enabled prop from native
         const { enabled: _enabled, ...nativeSettings } = settings;
+        const name = this.getDeviceDisplayName(settings);
+        const native = encryptDeviceSettings(nativeSettings, value => this.encrypt(value));
 
-        await this.extendObject(id, {
-            type: 'device',
-            common: {
-                name: this.getDeviceDisplayName(settings),
-            },
-            native: encryptDeviceSettings(nativeSettings, value => this.encrypt(value)),
-        });
+        const existing = isService(settings) ? await this.getObjectAsync(id) : undefined;
+        if (existing) {
+            // extendObject merges arrays by index: a miner that was deselected would stay in the service's list
+            existing.common.name = name;
+            existing.native = native;
+            await this.setObject(id, existing);
+        } else {
+            await this.extendObject(id, { type: 'device', common: { name }, native });
+        }
 
         // always add empty state, so that getObjectAsync works
         await this.extendObject(`${id}.empty`, {
@@ -474,7 +520,7 @@ export class MinerAdapter extends utils.Adapter {
             return;
         }
 
-        await this.initDevice(obj, isMiner(settings) || isPool(settings) ? settings.enabled : undefined);
+        await this.initDevice(obj, isKnownDevice(settings) ? settings.enabled : undefined);
     }
 
     /**
@@ -484,7 +530,7 @@ export class MinerAdapter extends utils.Adapter {
     public async updateDevice(settings: IOBrokerDeviceSettings): Promise<void> {
         // PS: don't just delDevice and addDevice, as this would lose all state history, ...
 
-        if (!isMiner(settings) && !isPool(settings)) {
+        if (!isKnownDevice(settings)) {
             this.log.error(`category ${settings.category} is not yet supported.`);
             return;
         }
@@ -530,7 +576,7 @@ export class MinerAdapter extends utils.Adapter {
             this.decrypt(value),
         );
 
-        if (!isMiner(settings) && !isPool(settings)) {
+        if (!isKnownDevice(settings)) {
             this.log.error(`deleteDevice category ${obj.native.category} not yet supported`);
             return false;
         }
@@ -547,6 +593,9 @@ export class MinerAdapter extends utils.Adapter {
         this.poolWorkerChannels.delete(relativeDeviceId);
         this.customChannelObjects.delete(relativeDeviceId);
         await this.updateConnectionState();
+        if (isMiner(settings)) {
+            await this.setMinerHasStats(settings, false);
+        }
 
         this.log.info(`${deviceId} deleted`);
         return true;
@@ -591,7 +640,7 @@ export class MinerAdapter extends utils.Adapter {
     }
 
     /**
-     * Whether the miner / pool of the device is initialized (connected, polled).
+     * Whether the miner / pool / service of the device is initialized (connected, polled).
      *
      * @param settings - the device settings
      */
@@ -600,11 +649,14 @@ export class MinerAdapter extends utils.Adapter {
         if (id === undefined) {
             return false;
         }
-        return isPool(settings) ? this.poolManager.hasPool(id) : this.minerManager.hasMiner(id);
+        if (isPool(settings)) {
+            return this.poolManager.hasPool(id);
+        }
+        return isService(settings) ? this.serviceManager.has(id) : this.minerManager.hasMiner(id);
     }
 
     /**
-     * Unload the miner / pool of the device.
+     * Unload the miner / pool / service of the device.
      *
      * @param settings - the device settings
      */
@@ -615,6 +667,12 @@ export class MinerAdapter extends utils.Adapter {
         }
         if (isPool(settings)) {
             await this.poolManager.close(id);
+        } else if (isService(settings)) {
+            await this.serviceManager.close(id);
+            const deviceId = this.getDeviceObjectId(settings);
+            this.serviceCalculations.delete(deviceId);
+            // a miner may have triggered a calculation that is still being written
+            await this.runExclusive(getCalculationQueueKey(deviceId), () => Promise.resolve());
         } else {
             await this.minerManager.close(id);
         }
@@ -629,7 +687,10 @@ export class MinerAdapter extends utils.Adapter {
         if (settings.name) {
             return settings.name;
         }
-        return isPool(settings) ? settings.settings.poolType : settings.settings.host;
+        if (isPool(settings)) {
+            return settings.settings.poolType;
+        }
+        return isService(settings) ? settings.settings.serviceType : settings.settings.host;
     }
 
     private async initDevice(device: ioBroker.DeviceObject, initialEnabled?: boolean): Promise<void> {
@@ -640,6 +701,11 @@ export class MinerAdapter extends utils.Adapter {
 
         if (isPool(settings)) {
             await this.initPoolDevice(device, settings, initialEnabled);
+            return;
+        }
+
+        if (isService(settings)) {
+            await this.initServiceDevice(device, settings, initialEnabled);
             return;
         }
 
@@ -769,14 +835,14 @@ export class MinerAdapter extends utils.Adapter {
         const deviceId = this.getDeviceObjectId(settings);
         await this.setState(`${deviceId}.info.online`, { val: online, ack: true });
         if (online) {
-            this.onlineDevices.set(
-                deviceId,
-                isMiner(settings) || isPool(settings) ? this.getDeviceDisplayName(settings) : deviceId,
-            );
+            this.onlineDevices.set(deviceId, isKnownDevice(settings) ? this.getDeviceDisplayName(settings) : deviceId);
         } else {
             this.onlineDevices.delete(deviceId);
         }
         await this.updateConnectionState();
+        if (!online && isMiner(settings)) {
+            await this.setMinerHasStats(settings, false);
+        }
     }
 
     /**
@@ -884,6 +950,9 @@ export class MinerAdapter extends utils.Adapter {
         // Always update online / lastSeen
         await this.setDeviceOnline(settings, true);
         await this.setState(`${deviceId}.info.lastSeen`, { val: Date.now(), ack: true });
+        if (isMiner(settings)) {
+            await this.setMinerHasStats(settings, true);
+        }
     }
 
     /**
@@ -1299,7 +1368,7 @@ export class MinerAdapter extends utils.Adapter {
         if (!channels) {
             // first poll of this run: the channels of earlier runs are checked for removed workers as well
             channels = { created: new Set(), missing: new Map() };
-            for (const workerId of await this.getPoolWorkerChannelIds(deviceId)) {
+            for (const workerId of await this.getChildChannelIds(`${deviceId}.workers`)) {
                 channels.missing.set(workerId, 0);
             }
             this.poolWorkerChannels.set(deviceId, channels);
@@ -1337,18 +1406,209 @@ export class MinerAdapter extends utils.Adapter {
     }
 
     /**
-     * The worker channels that exist below a pool device, as relative object ids.
+     * The channels that exist directly below a channel, as relative object ids.
      *
-     * @param deviceId - object id of the pool device
+     * @param parentId - relative object id of the parent channel
      */
-    private async getPoolWorkerChannelIds(deviceId: string): Promise<string[]> {
-        const prefix = `${deviceId}.workers.`;
+    private async getChildChannelIds(parentId: string): Promise<string[]> {
+        const prefix = `${parentId}.`;
         return (
             Object.keys(await this.getForeignObjectsAsync(`${this.namespace}.${prefix}*`, 'channel'))
                 .map(id => id.slice(this.namespace.length + 1))
-                // the worker channels only, nothing below them
+                // nothing below them
                 .filter(id => !id.slice(prefix.length).includes('.'))
         );
+    }
+
+    /**
+     * Create the states of a service and start polling it, unless it is disabled.
+     *
+     * @param device - the device object
+     * @param settings - the service settings
+     * @param initialEnabled - whether the device is enabled, if its `enabled` state doesn't exist yet
+     */
+    private async initServiceDevice(
+        device: ioBroker.DeviceObject,
+        settings: IOBrokerServiceSettings,
+        initialEnabled?: boolean,
+    ): Promise<void> {
+        let service: Service<ServiceSettings>;
+        try {
+            await this.createServiceStateObjects(settings);
+            const enabledState = await this.getStateAsync(`${device._id}.enabled`);
+            settings.enabled = (enabledState?.val ?? initialEnabled ?? true) as boolean;
+
+            const deviceId = this.getDeviceObjectId(settings);
+            await this.setState(`${deviceId}.info.serviceType`, { val: settings.settings.serviceType, ack: true });
+            await this.setState(`${deviceId}.enabled`, { val: settings.enabled, ack: true });
+            await this.setDeviceOnline(settings, false);
+
+            if (!settings.enabled) {
+                this.log.info(`service ${settings.name} is disabled`);
+                return;
+            }
+
+            if (settings.settings.id !== undefined && this.serviceManager.has(settings.settings.id)) {
+                this.log.debug(`service ${settings.settings.id} is already initialized`);
+                return;
+            }
+            service = await this.serviceManager.init(settings.settings);
+        } catch (e) {
+            this.log.error(
+                `could not initialize service ${settings.name || settings.settings.serviceType}: ${String(e)}`,
+            );
+            return;
+        }
+
+        service.subscribeToStats(async (stats: ServiceStats) => {
+            await this.processNewServiceStats(settings, stats);
+        });
+        service.subscribeToOnlineStatus(async (online: boolean) => {
+            await this.setDeviceOnline(settings, online);
+        });
+    }
+
+    private async createServiceStateObjects(settings: IOBrokerServiceSettings): Promise<void> {
+        const deviceId = this.getDeviceObjectId(settings);
+        const { minerIds } = settings.settings as WhatToMineSettings;
+
+        for (const [channel, name] of Object.entries(serviceChannels)) {
+            await this.extendObject(`${deviceId}.${channel}`, { type: 'channel', common: { name } });
+        }
+
+        await this.extendObject(`${deviceId}.enabled`, {
+            type: 'state',
+            common: { name: 'Enabled', type: 'boolean', role: 'switch.enable', read: true, write: true },
+        });
+
+        for (const [id, common] of Object.entries(getServiceStateObjects())) {
+            await this.extendObject(`${deviceId}.${id}`, { type: 'state', common });
+        }
+
+        for (const minerId of minerIds) {
+            const channelId = `${deviceId}.miners.${minerId}`;
+            const miner = await this.getObjectAsync(`miner.${minerId}`);
+            await this.extendObject(channelId, { type: 'channel', common: { name: miner?.common.name ?? minerId } });
+            for (const [id, common] of Object.entries(profitabilityStates)) {
+                await this.extendObject(`${channelId}.${id}`, { type: 'state', common });
+            }
+        }
+
+        // miners that were deselected
+        for (const channelId of await this.getChildChannelIds(`${deviceId}.miners`)) {
+            if (!minerIds.includes(channelId.slice(`${deviceId}.miners.`.length))) {
+                await this.delObjectAsync(channelId, { recursive: true });
+            }
+        }
+    }
+
+    private async processNewServiceStats(settings: IOBrokerServiceSettings, stats: ServiceStats): Promise<void> {
+        const deviceId = this.getDeviceObjectId(settings);
+
+        for (const [id, val] of Object.entries(getServiceStateValues(stats))) {
+            await this.setState(`${deviceId}.${id}`, { val, ack: true });
+        }
+
+        this.serviceCalculations.set(deviceId, {
+            settings: settings.settings as WhatToMineSettings,
+            stats,
+            activeMiners: new Set(),
+        });
+        await this.writeProfitability(deviceId);
+
+        await this.setDeviceOnline(settings, true);
+        await this.setState(`${deviceId}.info.lastSeen`, { val: Date.now(), ack: true });
+    }
+
+    /**
+     * Calculates the profitability of a service's miners with their current hashrate and power, and writes it.
+     *
+     * @param deviceId - object id of the service device
+     */
+    private writeProfitability(deviceId: string): Promise<void> {
+        return this.runExclusive(getCalculationQueueKey(deviceId), async () => {
+            const calculation = this.serviceCalculations.get(deviceId);
+            if (!calculation) {
+                // disabled or deleted while this calculation was waiting its turn
+                return;
+            }
+            const { settings, stats } = calculation;
+
+            const loads: MiningLoad[] = [];
+            calculation.activeMiners = new Set(settings.minerIds.filter(id => this.minersWithStats.has(id)));
+            for (const minerId of settings.minerIds) {
+                const load = calculation.activeMiners.has(minerId)
+                    ? await this.getMinerLoad(minerId, settings.power)
+                    : { hashrate: 0, power: 0 };
+                loads.push(load);
+                await this.writeStates(
+                    `${deviceId}.miners.${minerId}`,
+                    getProfitabilityStateValues(calculateProfitability(load, stats.market, settings)),
+                );
+            }
+
+            const total =
+                settings.minerIds.length > 0
+                    ? sumLoads(loads)
+                    : { hashrate: settings.hashrate, power: settings.power || undefined };
+            await this.writeStates(
+                `${deviceId}.profitability`,
+                getProfitabilityStateValues(calculateProfitability(total, stats.market, settings)),
+            );
+        });
+    }
+
+    private async writeStates(parentId: string, values: Record<string, ioBroker.StateValue>): Promise<void> {
+        for (const [id, val] of Object.entries(values)) {
+            await this.setState(`${parentId}.${id}`, { val, ack: true });
+        }
+    }
+
+    /**
+     * The hashrate and power a miner reported last.
+     *
+     * @param minerId - id of the miner
+     * @param fallbackPower - power in W to assume if the miner doesn't report it, 0 for none
+     */
+    private async getMinerLoad(minerId: string, fallbackPower: number): Promise<MiningLoad> {
+        const value = async (id: string): Promise<number | undefined> => {
+            const val = (await this.getStateAsync(`miner.${minerId}.stats.${id}`))?.val;
+            return typeof val === 'number' ? val : undefined;
+        };
+        return {
+            hashrate: await value('totalHashrate'),
+            power: (await value('power')) ?? (fallbackPower || undefined),
+        };
+    }
+
+    /**
+     * Remembers whether there are current statistics of a miner. When that changes, the services using the miner are
+     * calculated again right away: their next poll can be many minutes off, e.g. after the adapter start, when
+     * services may be polled before the miners.
+     *
+     * @param settings - the miner's device settings
+     * @param hasStats - whether the miner is reachable and its statistics have been written
+     */
+    private async setMinerHasStats(settings: IOBrokerMinerSettings, hasStats: boolean): Promise<void> {
+        const minerId = settings.settings.id;
+        if (minerId === undefined) {
+            return;
+        }
+        if (hasStats) {
+            this.minersWithStats.add(minerId);
+        } else {
+            this.minersWithStats.delete(minerId);
+        }
+        for (const [deviceId, calculation] of this.serviceCalculations) {
+            if (calculation.settings.minerIds.includes(minerId) && calculation.activeMiners.has(minerId) !== hasStats) {
+                try {
+                    await this.writeProfitability(deviceId);
+                } catch (e) {
+                    // must not count as a failure of the miner
+                    this.log.error(`could not calculate the profitability of ${deviceId}: ${String(e)}`);
+                }
+            }
+        }
     }
 
     private scheduleUpdateChecks(): void {
@@ -1487,7 +1747,7 @@ export class MinerAdapter extends utils.Adapter {
     }
 
     private getDeviceObjectId(settings: IOBrokerDeviceSettings): string {
-        if (!isMiner(settings) && !isPool(settings)) {
+        if (!isKnownDevice(settings)) {
             this.log.error(`category ${settings.category} is not yet supported.`);
             return '<unsupported>';
         }
@@ -1527,6 +1787,16 @@ export class MinerAdapter extends utils.Adapter {
             },
         });
     }
+}
+
+/**
+ * Key of the queue the calculations of a service run in, see `runExclusive`. Not the one of the device: closing the
+ * service, which runs in there, waits for a calculation in progress.
+ *
+ * @param deviceId - relative object id of the service device
+ */
+function getCalculationQueueKey(deviceId: string): string {
+    return `${deviceId}#profitability`;
 }
 
 if (require.main !== module) {
