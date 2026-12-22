@@ -43,18 +43,36 @@ export function parseNumber(value: unknown): number | undefined {
 }
 
 /**
+ * The units hashrates are shown and entered in, each 1000 times the one before.
+ */
+export const hashrateUnits = ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s', 'PH/s', 'EH/s', 'ZH/s'] as const;
+
+/**
+ * Split a hashrate in H/s into a value and a fitting unit for editing it. Unlike {@link formatHashrate} the value
+ * isn't rounded.
+ *
+ * @param hashesPerSecond - the hashrate in H/s
+ */
+export function splitHashrate(hashesPerSecond: number): { value: number; unit: (typeof hashrateUnits)[number] } {
+    let index = 0;
+    while (hashesPerSecond >= 1000 ** (index + 1) && index < hashrateUnits.length - 1) {
+        index++;
+    }
+    return { value: hashesPerSecond / 1000 ** index, unit: hashrateUnits[index] };
+}
+
+/**
  * Format a hashrate in H/s with a fitting unit, e.g. `27.98 TH/s`.
  *
  * @param hashesPerSecond - the hashrate in H/s
  */
 export function formatHashrate(hashesPerSecond: number): string {
-    const units = ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s', 'PH/s', 'EH/s', 'ZH/s'];
     let value = hashesPerSecond;
     let index = 0;
     // compare the rounded value: 999999 H/s is "1 MH/s", not "1000 kH/s"
-    while (Math.abs(Number(value.toFixed(2))) >= 1000 && index < units.length - 1) {
+    while (Math.abs(Number(value.toFixed(2))) >= 1000 && index < hashrateUnits.length - 1) {
         value /= 1000;
         index++;
     }
-    return `${Number(value.toFixed(2))} ${units[index]}`;
+    return `${Number(value.toFixed(2))} ${hashrateUnits[index]}`;
 }

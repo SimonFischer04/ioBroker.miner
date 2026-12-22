@@ -72,6 +72,13 @@ so the script enters the fixture's MAC. Check the data arrived:
 cd .dev-server/default && ./iob list states "miner.0.miner.*.custom.*"
 ```
 
+A WhatToMine service (Bitcoin) calculating with that miner, from the real whattomine.com:
+
+```bash
+node .claude/skills/run-adapter/scripts/add-whattomine-service.js "WhatToMine BTC" "Avalon Nano 3S" 0.1
+cd .dev-server/default && ./iob list states "miner.0.service.*"
+```
+
 ## 6. Drive the admin with Playwright
 
 `scripts/admin.js` exports `openAdmin(hash, { scale })` and `openDeviceManager({ scale })`. Use `scale: 2` for
@@ -89,9 +96,9 @@ const { openDeviceManager } = require('/home/user/ioBroker.miner/.claude/skills/
 Things that are not obvious (viewport 1400×900, CSS pixels):
 
 - **Don't wait for `networkidle`**: admin keeps a socket open, so `goto` times out. Use `domcontentloaded` + ~6 s.
-- **Tip dialog**: every fresh browser context shows "Did you know?". `openAdmin` clicks its `Ok`.
+- **News and tip dialogs**: every fresh browser context shows unread news and "Did you know?". `openAdmin` closes them.
 - **Device manager**: instance settings `#tab-instances/config/system.adapter.miner.0`, then the "Devices" tab.
-  Toolbar: refresh at (247, 139), "+" (add device) at (300, 139).
+  Toolbar: refresh at (289, 139), "+" (add device) at (343, 139).
 - **First device card**: the controls button (gamepad icon, bottom right of the card) is at (498, 516). It opens the
   controls dialog: profile, custom features per channel (Light, Display, Dust Filter → "Reset Filter Reminder"),
   closed with `Escape`. The card itself shows the read-only custom features (e.g. Filter Runtime, Filter Cleaning Due).

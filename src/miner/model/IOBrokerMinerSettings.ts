@@ -10,6 +10,7 @@ import type {
 } from '../../lib/miner/model/MinerSettings';
 import type { Category, categoryKeys } from '../../lib/miner/model/Category';
 import type { BraiinsPoolSettings, PoolSettings } from '../../lib/miner/model/PoolSettings';
+import type { ServiceSettings } from '../../lib/miner/model/ServiceSettings';
 import { Logger } from '../../lib/miner/model/Logger';
 
 const logger = Logger.getLogger('IOBrokerMinerSettings');
@@ -82,9 +83,31 @@ export interface IOBrokerPoolSettings extends IOBrokerDeviceSettings {
 }
 
 /**
+ *
+ */
+export interface IOBrokerServiceSettings extends IOBrokerDeviceSettings {
+    /**
+     *
+     */
+    category: (typeof categoryKeys)[2];
+    /**
+     * name for the user to identify the service
+     */
+    name: string;
+    /**
+     * adapter allows to temporarily disable a service (not polled)
+     */
+    enabled: boolean;
+    /**
+     *
+     */
+    settings: ServiceSettings;
+}
+
+/**
  * Settings of a device the adapter knows how to handle.
  */
-export type IOBrokerKnownDeviceSettings = IOBrokerMinerSettings | IOBrokerPoolSettings;
+export type IOBrokerKnownDeviceSettings = IOBrokerMinerSettings | IOBrokerPoolSettings | IOBrokerServiceSettings;
 
 // TODO: check everywhere this is used
 /**
@@ -101,6 +124,23 @@ export function isMiner(settings?: Partial<IOBrokerDeviceSettings>): settings is
  */
 export function isPool(settings?: Partial<IOBrokerDeviceSettings>): settings is IOBrokerPoolSettings {
     return settings?.category === 'pool';
+}
+
+/**
+ *
+ * @param settings - the device settings to check
+ */
+export function isService(settings?: Partial<IOBrokerDeviceSettings>): settings is IOBrokerServiceSettings {
+    return settings?.category === 'service';
+}
+
+/**
+ * Whether the adapter knows how to handle devices of this category.
+ *
+ * @param settings - the device settings to check
+ */
+export function isKnownDevice(settings?: Partial<IOBrokerDeviceSettings>): settings is IOBrokerKnownDeviceSettings {
+    return isMiner(settings) || isPool(settings) || isService(settings);
 }
 
 /**
@@ -137,6 +177,10 @@ export function encryptDeviceSettings(
 ): IOBrokerDeviceSettings {
     if (isPool(settings)) {
         transformPoolSecrets(settings, encryptFunction);
+        return settings;
+    }
+    if (isService(settings)) {
+        // no service has secrets yet
         return settings;
     }
     if (!isMiner(settings)) {
@@ -214,6 +258,10 @@ export function decryptDeviceSettings(
 ): IOBrokerDeviceSettings {
     if (isPool(settings)) {
         transformPoolSecrets(settings, decryptFunction);
+        return settings;
+    }
+    if (isService(settings)) {
+        // no service has secrets yet
         return settings;
     }
     if (!isMiner(settings)) {

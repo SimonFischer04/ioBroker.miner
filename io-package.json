@@ -236,7 +236,7 @@
       "type": "state",
       "common": {
         "role": "info.status",
-        "name": "List of reachable miners and pools",
+        "name": "List of reachable miners, pools and services",
         "type": "string",
         "read": true,
         "write": false,
